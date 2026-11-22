@@ -49,7 +49,10 @@ uvicorn app.main:app --reload --port 8000
 6. **订阅停顿/恢复**：`POST /api/demo/subscriptions/sub_audit/stall` 让订阅进入
    stalled（仍阻断清理）；`.../resume` 恢复为 online（**仍然阻断**）。只有显式
    `disabled` 且解绑的订阅不阻断。
-7. `POST /api/demo/reset` 重置演示数据。
+7. **同名槽重录**：按第 4 步产生一条 `failed` 预览后，清除注入、重新预览并确认
+   成功把槽删掉；再用 `POST /api/slots` 录入同名槽 → `GET /api/inventory` 中该槽
+   `pending_cleanup` 显示此前的 `failed` 记录（`completed` 不会被显示）。
+8. `POST /api/demo/reset` 重置演示数据（清空预览与待清理索引，库存只剩重置后记录）。
 
 ## 数据模型与规则
 
@@ -80,6 +83,35 @@ uvicorn app.main:app --reload --port 8000
   `failed/rejected/expired/cancelled/applying` 不能再次确认。
 - 所有写操作在单进程内串行（`RLock`）+ `BEGIN IMMEDIATE`，单容器部署下无并发写竞态。
 
+## 待清理查询与库存一致性
+
+`GET /api/inventory` 的"待清理"字段不再扫描全部历史预览计划，而是按槽定位：
+
+- `preview_slots` 为每条"非 completed"预览保存 `(preview_id, slot_name, created_at)`
+  并在 `(slot_name, created_at DESC, preview_id DESC)` 上建索引。每次库存读取按当前
+  库存中的槽名做一次索引 seek，取**该槽最新一条符合现有规则**（`preview` / `applying`
+  / `failed` / `rejected` / `expired`）的记录，只读取命中预览的
+  `status/created_at/expires_at/result_json/reject_reason`，不再 JSON 解析历史计划。
+- 该索引在**生成预览的同一事务**内写入，并在确认成功置 `completed` 的同一事务内
+  移除；清理失败、拒绝、崩溃恢复只改预览状态、不删索引行，因此仍能作为"最新一条"。
+- 同名槽被清理后重新录入：`completed` 永久排除，库存会显示该槽名下**最新一条仍适用
+  的旧预览**；没有则显示"—"。
+- 索引行**不随槽删除而删除**，所以重录同名槽后旧记录仍可回填显示；重置演示数据会
+  同时清空 `previews` 与 `preview_slots`。
+- 库存读取（槽、待清理、故障开关）与 `/api/state` 都在同一个 `db.read_snapshot`
+  （SQLite 延迟读事务）内完成，读到的是**同一份已提交数据**：清理确认、注入失败回滚、
+  重启恢复、演示重置期间不会出现"槽已删/未删"与"待清理状态"互相矛盾的组合。
+
+## 旧 SQLite 库升级
+
+- `schema_meta.schema_version` 记录结构版本（当前 `2`）。启动时若版本落后，会把
+  历史非 completed 预览回填进 `preview_slots`，并把版本标记**与回填放在同一个
+  `BEGIN IMMEDIATE` 事务**里提交。
+- 升级中途进程被杀/语句失败会整体回滚，数据库保持升级前状态；下次启动（或下一次
+  成功打开连接）自动重试。版本标记只会在回填完整后写入，所以**第一次成功读取库存
+  就能看到升级前已有的旧记录**，不存在"表已建但索引只填了一半"的中间态。
+- 高版本数据库（`schema_version` 大于程序支持值）会拒绝启动，避免旧程序写坏新结构。
+
 ## 测试
 
 ```bash
@@ -92,13 +124,19 @@ python -m pytest tests -q
 订阅停顿阻断与恢复、注入清理失败回滚、提交前崩溃与恢复、演示接口开关、SQLite 层
 原子性与外键约束；以及按文档走一遍的 storyboard 场景。
 
+另外覆盖本次优化：按槽取最新适用预览（completed 排除、坏 JSON 历史计划不再被解析）、
+同名槽清理后重录显示最新旧记录、注入失败/崩溃/恢复期间库存与预览状态一致、读快照下
+并发提交不可见、重置后只剩重置后记录、旧版库首次读取即可见旧记录、升级中断回滚后可重试。
+
 ## 已完成 / 已验证 / 未完成
 
 已完成：上述 API、计算、两段式事务确认、恢复扫描、故障注入、`/docs` 与 `/demo` 页面、
-Dockerfile 与 Compose、测试套件。
+Dockerfile 与 Compose、测试套件；按槽索引的待清理查询、同快照库存读取、可重试的
+版本化旧库升级。
 
-已验证：`python -m pytest tests -q` 全部通过（50 项）；在本地以真实 uvicorn 进程启动后，
-通过 HTTP 走通库存 → 预览 → 漂移拒绝 → 注入失败保留 → 清理成功 → 重启后历史保留。
+已验证：`python -m pytest tests -q` 全部通过（62 项）；在本地以真实 uvicorn 进程启动后，
+通过 HTTP 走通库存 → 预览 → 漂移拒绝 → 注入失败保留 → 清理成功 → 重启后历史保留，
+并实测旧版库升级与清理期间的库存读取。
 
 未完成 / 已知限制：
 

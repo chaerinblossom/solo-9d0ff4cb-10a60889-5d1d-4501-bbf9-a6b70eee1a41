@@ -8,6 +8,11 @@ from typing import Iterator
 from . import clock
 from .config import Settings
 
+# Bumped whenever an existing database needs more than CREATE IF NOT EXISTS.
+# Version 2 introduced ``preview_slots`` so pending cleanup can be looked up
+# per slot through an index instead of scanning every historical plan.
+SCHEMA_VERSION = 2
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cluster (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -64,6 +69,28 @@ CREATE TABLE IF NOT EXISTS previews (
 CREATE INDEX IF NOT EXISTS idx_previews_status ON previews(status);
 CREATE INDEX IF NOT EXISTS idx_previews_created ON previews(created_at DESC);
 
+-- One row per (preview, slot) for every preview that can still show up as
+-- "pending cleanup" (i.e. everything except completed).  Inventory reads can
+-- therefore seek the newest applicable preview per slot instead of scanning
+-- and JSON-decoding every historical plan.  Rows are removed atomically when
+-- a preview completes; they deliberately survive slot deletion so that
+-- re-entering a slot with the same name still surfaces an older pending
+-- preview.
+CREATE TABLE IF NOT EXISTS preview_slots (
+    preview_id TEXT NOT NULL REFERENCES previews(id) ON DELETE CASCADE,
+    slot_name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, slot_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_preview_slots_latest
+    ON preview_slots(slot_name, created_at DESC, preview_id DESC);
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS demo_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -85,6 +112,16 @@ def utc_now() -> int:
     return clock.now()
 
 
+# Preview states that can still surface as "pending cleanup" for a slot.
+# ``completed`` is terminal-success and therefore excluded; a slot re-entered
+# under the same name must fall back to the newest *applicable* older preview.
+PENDING_PREVIEW_STATUSES = ("preview", "applying", "failed", "rejected", "expired")
+
+
+def pending_placeholders() -> str:
+    return ", ".join("?" for _ in PENDING_PREVIEW_STATUSES)
+
+
 def connect(settings: Settings) -> sqlite3.Connection:
     settings.ensure_parent()
     conn = sqlite3.connect(
@@ -102,6 +139,79 @@ def connect(settings: Settings) -> sqlite3.Connection:
 def initialize(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _ensure_schema_version(conn)
+
+
+def _read_schema_version(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+    if row is None:
+        return None
+    try:
+        return int(row["value"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _ensure_schema_version(conn: sqlite3.Connection) -> None:
+    """Bring an existing database to ``SCHEMA_VERSION``; safe to retry.
+
+    The whole upgrade (index backfill + version marker) runs in one
+    ``BEGIN IMMEDIATE`` transaction.  A process killed mid-upgrade therefore
+    leaves the database exactly as it was, and the next ``initialize`` simply
+    runs the upgrade again.  The version marker is only written after the
+    backfill is complete, so an inventory read can never observe a
+    half-migrated index.
+    """
+    version = _read_schema_version(conn)
+    if version == SCHEMA_VERSION:
+        return
+    if version is not None and version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"数据库 schema 版本 {version} 高于程序支持的 {SCHEMA_VERSION}，请使用匹配版本启动"
+        )
+    with transaction(conn):
+        # Re-check under the write lock in case a concurrent connection won.
+        version = _read_schema_version(conn)
+        if version == SCHEMA_VERSION:
+            return
+        if version is not None and version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库 schema 版本 {version} 高于程序支持的 {SCHEMA_VERSION}，请使用匹配版本启动"
+            )
+
+        # v2: index every non-completed preview by slot.  Historical rows are
+        # the source of truth for the index.  ``json_valid`` guards the
+        # table-valued function: a corrupted plan was already unreadable
+        # before v2, so it is skipped instead of blocking the upgrade.
+        placeholders = pending_placeholders()
+        conn.execute(
+            f"""
+            WITH valid AS (
+                SELECT id, created_at, plan_json
+                FROM previews
+                WHERE status IN ({placeholders})
+                  AND json_valid(plan_json)
+                  AND json_type(plan_json, '$.slot_names') = 'array'
+            )
+            INSERT OR IGNORE INTO preview_slots (preview_id, slot_name, created_at)
+            SELECT v.id, j.value, v.created_at
+            FROM valid v, json_each(v.plan_json, '$.slot_names') j
+            WHERE j.type = 'text' AND j.value <> ''
+            """,
+            PENDING_PREVIEW_STATUSES,
+        )
+        # Defensive: completed previews must never appear as pending, even if
+        # an earlier interrupted/manual edit left rows behind.
+        conn.execute(
+            "DELETE FROM preview_slots WHERE preview_id IN "
+            "(SELECT id FROM previews WHERE status NOT IN (%s))" % placeholders,
+            PENDING_PREVIEW_STATUSES,
+        )
+        conn.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
 
 
 def close(conn: sqlite3.Connection) -> None:
@@ -125,6 +235,41 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Pin one committed read snapshot for every statement in the block.
+
+    SQLite (WAL mode) establishes the snapshot at the first read inside a
+    deferred transaction, so inventory can read slots, pending previews and
+    faults and always report one coherent committed state -- never a slot
+    list from before a cleanup paired with preview state from after it.
+    """
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+
+def index_preview_slots(
+    conn: sqlite3.Connection, preview_id: str, slot_names: list[str], created_at: int
+) -> None:
+    """Maintain the per-slot pending-cleanup index (caller owns the txn)."""
+    for name in dict.fromkeys(slot_names):  # stable de-duplication
+        conn.execute(
+            "INSERT OR IGNORE INTO preview_slots (preview_id, slot_name, created_at) "
+            "VALUES (?, ?, ?)",
+            (preview_id, name, created_at),
+        )
+
+
+def unindex_preview(conn: sqlite3.Connection, preview_id: str) -> None:
+    conn.execute("DELETE FROM preview_slots WHERE preview_id = ?", (preview_id,))
 
 
 def record_event(
@@ -250,6 +395,7 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> None:
     now = utc_now()
     with transaction(conn):
         if reset:
+            conn.execute("DELETE FROM preview_slots")
             conn.execute("DELETE FROM previews")
             conn.execute("DELETE FROM events")
             conn.execute("DELETE FROM subscriptions")

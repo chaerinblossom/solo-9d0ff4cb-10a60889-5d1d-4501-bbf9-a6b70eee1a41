@@ -5,6 +5,7 @@ import json
 import sqlite3
 from typing import Any, Iterable
 
+from . import db
 from .db import utc_now
 from .lsn import format_lsn, human_bytes
 
@@ -372,38 +373,98 @@ def build_cleanup_plan(
     }
 
 
-def pending_cleanup_map(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-    """Latest unfinished or failed preview touching each slot.
+def pending_cleanup_map(
+    conn: sqlite3.Connection, slot_names: Iterable[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Latest applicable preview touching each slot, located through the index.
+
+    ``preview_slots`` holds one row per (unfinished/failed preview, slot), so
+    the newest applicable preview for a slot is found with a single indexed
+    lookup per slot.  Only the matched preview's small detail columns are
+    read; historical plans are never scanned or JSON-decoded.
+
+    ``completed`` is terminal-success and excluded: after a slot is cleaned
+    and re-entered under the same name, the newest *older* applicable preview
+    (failed/rejected/expired/preview/applying) is what the operator sees.
 
     ``rejected`` is the terminal state for a preview that refused to apply
     (drift, expiry, blocked slots), so it belongs here: the operator must see
-    which slot's cleanup was refused and why.  Completed previews are not
-    pending and are excluded.
+    which slot's cleanup was refused and why.
     """
+    if slot_names is None:
+        # Recursive skip-scan over the covering index: one index seek per
+        # distinct slot instead of a full DISTINCT scan of the index (which
+        # grows with preview history, not with the number of live slots).
+        wanted = [
+            row["n"]
+            for row in conn.execute(
+                """
+                WITH RECURSIVE names(n) AS (
+                    SELECT MIN(slot_name) FROM preview_slots
+                    UNION ALL
+                    SELECT (SELECT MIN(p.slot_name) FROM preview_slots p
+                             WHERE p.slot_name > names.n)
+                      FROM names
+                     WHERE names.n IS NOT NULL
+                )
+                SELECT n FROM names WHERE n IS NOT NULL ORDER BY n
+                """
+            )
+        ]
+    else:
+        wanted = sorted(set(slot_names))
+    if not wanted:
+        return {}
+
+    # Keep well below SQLITE_MAX_VARIABLE_NUMBER; inventory is normally a
+    # handful of slots, but large inventories must not fail either.
+    result: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(wanted), 400):
+        result.update(_latest_pending_for_slots(conn, wanted[start : start + 400]))
+    return result
+
+
+def _latest_pending_for_slots(
+    conn: sqlite3.Connection, wanted: list[str]
+) -> dict[str, dict[str, Any]]:
     rows = conn.execute(
-        """
-        SELECT id, status, created_at, expires_at, plan_json, result_json, reject_reason
-        FROM previews
-        WHERE status IN ('preview', 'applying', 'failed', 'rejected', 'expired')
-        ORDER BY created_at DESC, id DESC
-        """
+        f"""
+        WITH wanted(slot_name) AS (VALUES {", ".join("(?)" for _ in wanted)}),
+        latest AS (
+            SELECT w.slot_name,
+                   (SELECT ps.preview_id
+                      FROM preview_slots ps
+                      JOIN previews p ON p.id = ps.preview_id
+                     WHERE ps.slot_name = w.slot_name
+                       AND p.status IN ({db.pending_placeholders()})
+                     ORDER BY ps.created_at DESC, ps.preview_id DESC
+                     LIMIT 1) AS preview_id
+              FROM wanted w
+        )
+        SELECT p.id, p.status, p.created_at, p.expires_at, p.result_json, p.reject_reason,
+               l.slot_name
+        FROM latest l
+        JOIN previews p ON p.id = l.preview_id
+        ORDER BY l.slot_name
+        """,
+        [*wanted, *db.PENDING_PREVIEW_STATUSES],
     ).fetchall()
+
     result: dict[str, dict[str, Any]] = {}
     for row in rows:
-        plan = json.loads(row["plan_json"])
-        for slot_name in plan.get("slot_names", []):
-            if slot_name in result:
-                continue
-            entry: dict[str, Any] = {
-                "preview_id": row["id"],
-                "status": row["status"],
-                "created_at": row["created_at"],
-                "expires_at": row["expires_at"],
-            }
-            if row["status"] == "failed" and row["result_json"]:
-                result_doc = json.loads(row["result_json"])
-                entry["error"] = result_doc.get("error")
-            if row["status"] in {"rejected", "expired"} and row["reject_reason"]:
-                entry["reason"] = row["reject_reason"]
-            result[slot_name] = entry
+        entry: dict[str, Any] = {
+            "preview_id": row["id"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+        }
+        if row["status"] == "failed" and row["result_json"]:
+            # A corrupted result document must not make inventory unreadable.
+            try:
+                entry["error"] = json.loads(row["result_json"]).get("error")
+            except (TypeError, ValueError, AttributeError):
+                pass
+        if row["status"] in {"rejected", "expired"} and row["reject_reason"]:
+            entry["reason"] = row["reject_reason"]
+        result[row["slot_name"]] = entry
     return result

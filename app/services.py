@@ -445,6 +445,9 @@ def create_preview(
                 note,
             ),
         )
+        # Same transaction as the preview row: the pending-cleanup index and
+        # the preview it points at are committed (or rolled back) together.
+        db.index_preview_slots(conn, preview_id, slot_names, now)
         db.record_event(conn, "preview_created", preview_id=preview_id, detail={"slot_names": slot_names}, at=now)
         return _preview_view(_get_preview_row(conn, preview_id), include_snapshot=True)
 
@@ -685,6 +688,10 @@ def confirm_preview(
                     """,
                     (now, json.dumps(result, ensure_ascii=False), note, preview_id),
                 )
+                # Completed previews are not pending any more.  The delete and
+                # the index removal commit together, so an inventory read can
+                # never pair a deleted slot with its now-stale pending entry.
+                db.unindex_preview(conn, preview_id)
                 conn.execute(
                     "UPDATE cluster SET revision = revision + 1, updated_at = ? WHERE id = 1", (now,)
                 )
@@ -818,19 +825,27 @@ def reseed(conn: sqlite3.Connection) -> dict[str, Any]:
         return {"ok": True}
 
 
-def state_document(conn: sqlite3.Connection) -> dict[str, Any]:
+def faults_document(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Fault-injection switches only; cheap enough for inventory reads."""
     state = db.read_demo_state(conn)
+    return {
+        "cleanup_failure_slots": sorted(_cleanup_failure_slots(conn)),
+        "crash_before_commit_armed": STALL_KEY_PREFIX in state,
+    }
+
+
+def state_document(conn: sqlite3.Connection) -> dict[str, Any]:
     cluster = conn.execute("SELECT wal_boundary_lsn, revision FROM cluster WHERE id = 1").fetchone()
+    slot_names = [row["name"] for row in conn.execute("SELECT name FROM slots ORDER BY name")]
     return {
         "cluster": {
             "wal_boundary_lsn": format_lsn(int(cluster["wal_boundary_lsn"])),
             "revision": int(cluster["revision"]),
         },
-        "faults": {
-            "cleanup_failure_slots": sorted(_cleanup_failure_slots(conn)),
-            "crash_before_commit_armed": STALL_KEY_PREFIX in state,
-        },
-        "pending_cleanup": pending_cleanup_map(conn),
+        "faults": faults_document(conn),
+        # "Pending cleanup" means pending *for a slot that exists in the
+        # inventory*; index rows for slots that were cleaned are not shown.
+        "pending_cleanup": pending_cleanup_map(conn, slot_names),
         "events": [
             {
                 "at": row["at"],

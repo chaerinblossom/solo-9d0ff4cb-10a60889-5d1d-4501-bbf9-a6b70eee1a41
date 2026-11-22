@@ -148,9 +148,15 @@ def update_cluster(payload: ClusterUpdate, conn: sqlite3.Connection = Depends(ge
 
 @app.get("/api/inventory", tags=["演练入口", "状态"])
 def inventory(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
-    snapshot = load_snapshot(conn)
-    view = build_inventory_view(snapshot, pending_cleanup_map(conn))
-    view["faults"] = services.state_document(conn)["faults"]
+    with db.read_snapshot(conn):
+        snapshot = load_snapshot(conn)
+        # Slot state and pending-cleanup entries are read inside the same
+        # committed snapshot (see db.read_snapshot), so cleanup/failure/
+        # restart-recovery transitions are never observed half-applied.
+        view = build_inventory_view(
+            snapshot, pending_cleanup_map(conn, [s["name"] for s in snapshot["slots"]])
+        )
+        view["faults"] = services.faults_document(conn)
     return view
 
 
@@ -321,15 +327,16 @@ def demo_reset(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
 
 @app.get("/api/state", tags=["状态"])
 def state(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
-    doc = services.state_document(conn)
-    inventory_view = build_inventory_view(load_snapshot(conn), doc["pending_cleanup"])
-    return {
-        "cluster": doc["cluster"],
-        "faults": doc["faults"],
-        "inventory": inventory_view,
-        "pending_cleanup": doc["pending_cleanup"],
-        "events": doc["events"],
-    }
+    with db.read_snapshot(conn):
+        doc = services.state_document(conn)
+        inventory_view = build_inventory_view(load_snapshot(conn), doc["pending_cleanup"])
+        return {
+            "cluster": doc["cluster"],
+            "faults": doc["faults"],
+            "inventory": inventory_view,
+            "pending_cleanup": doc["pending_cleanup"],
+            "events": doc["events"],
+        }
 
 
 # ---------------------------------------------------------------------------
